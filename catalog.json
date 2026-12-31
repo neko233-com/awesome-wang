@@ -16,6 +16,13 @@
       "version": "0.15.0"
     },
     {
+      "repository": "https://github.com/neko233-com/wang-bytes",
+      "module_path": ".",
+      "revision": "5e4bcf8656c0dda6d1d3deae095948d0fd56d06a",
+      "name": "wang-bytes",
+      "version": "0.1.0"
+    },
+    {
       "repository": "https://github.com/neko233-com/wang-image",
       "module_path": ".",
       "revision": "45932eb9b57f0c6e86a33eb52150051ea1cd19fc",
