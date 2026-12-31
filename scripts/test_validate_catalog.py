@@ -1,0 +1,298 @@
+"""Offline small fixtures; no network or module execution."""
+import base64
+import hashlib
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, MagicMock
+
+# This file is run through python -m unittest discover -s scripts.
+import validate_catalog as v
+
+BASE = "1" * 40
+HEAD = "2" * 40
+ROOT = "3" * 40
+NEXT = "4" * 40
+MODULE = "5" * 40
+TREE = "6" * 40
+SUB = "7" * 40
+SOURCE = "8" * 40
+EXTERNAL = "ExampleOrg/example-wang"
+URL = "https://github.com/" + EXTERNAL
+RECORD = {"repository": URL, "module_path": "libs/Core", "revision": MODULE, "name": "Core", "version": "1.2.3"}
+OLD = {"repository": "https://github.com/Acme/a", "module_path": ".", "revision": BASE, "name": "A", "version": "0.1.0"}
+MANIFEST = b'[package]\nname = "Core"\nversion = "1.2.3"\nentry = "src/Main.wang"\n'
+SRC_TREE = "9" * 40
+LIBS_TREE = "a" * 40
+
+
+def encode(modules):
+    return (json.dumps({"schema": 1, "modules": modules}, sort_keys=True) + "\n").encode()
+
+
+def sha(raw):
+    return hashlib.sha1(f"blob {len(raw)}".encode() + b"\0" + raw).hexdigest()
+
+
+def remote_blob(raw):
+    return {"sha": sha(raw), "encoding": "base64", "size": len(raw), "content": base64.b64encode(raw).decode()}
+
+
+def node(name, oid, typ="blob", mode="100644"):
+    return {"path": name, "sha": oid, "type": typ, "mode": mode}
+
+
+def remote_tree(oid, *rows):
+    return {"sha": oid, "truncated": False, "tree": list(rows)}
+
+
+class Fake:
+    def __init__(self, data):
+        self.data = data
+        self.calls = []
+
+    def get(self, path):
+        self.calls.append(path)
+        return self.data[path]
+
+
+def fixture(manifest=MANIFEST, old=None, new=None):
+    old = encode([OLD]) if old is None else old
+    new = encode([OLD, RECORD]) if new is None else new
+    repo = "/repos/" + v.REPO
+    ext = "/repos/" + EXTERNAL
+    pr = {"number": 1, "state": "open", "draft": False, "merged": False, "changed_files": 1, "commits": 1,
+          "base": {"repo": {"full_name": v.REPO}, "ref": "main", "sha": BASE}, "head": {"sha": HEAD}}
+    records = {
+        repo + "/pulls/1": pr,
+        repo + "/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"sha": BASE}},
+        repo + "/git/commits/" + BASE: {"sha": BASE, "tree": {"sha": ROOT}},
+        repo + "/git/commits/" + HEAD: {"sha": HEAD, "tree": {"sha": NEXT}, "parents": [{"sha": BASE}]},
+        repo + "/git/trees/" + ROOT: remote_tree(ROOT, node(v.CATALOG, sha(old))),
+        repo + "/git/trees/" + NEXT: remote_tree(NEXT, node(v.CATALOG, sha(new))),
+        repo + "/pulls/1/files?per_page=2": [{"filename": v.CATALOG, "status": "modified", "sha": sha(new)}],
+        repo + "/git/blobs/" + sha(new): remote_blob(new),
+        ext: {"full_name": EXTERNAL, "html_url": URL, "private": False, "visibility": "public",
+              "archived": False, "disabled": False, "default_branch": "main"},
+        ext + "/branches/main": {"commit": {"sha": MODULE}},
+        ext + "/git/commits/" + MODULE: {"sha": MODULE, "tree": {"sha": TREE}},
+        ext + "/git/trees/" + TREE: remote_tree(TREE, node("libs", LIBS_TREE, "tree", "040000")),
+        ext + "/git/trees/" + LIBS_TREE: remote_tree(LIBS_TREE, node("Core", SUB, "tree", "040000")),
+        ext + "/git/trees/" + SUB: remote_tree(SUB, node("wang.toml", sha(manifest)), node("src", SRC_TREE, "tree", "040000")),
+        ext + "/git/blobs/" + sha(manifest): remote_blob(manifest),
+        ext + "/git/trees/" + SRC_TREE: remote_tree(SRC_TREE, node("Main.wang", SOURCE)),
+    }
+    return Fake(records), old
+
+
+class CatalogTests(unittest.TestCase):
+    def test_seed(self):
+        catalog = v.load_catalog(Path("catalog.json").read_bytes())
+        self.assertEqual(len(catalog), 5)
+        self.assertTrue(all(r["repository"].startswith("https://github.com/neko233-com/") for r in catalog.values()))
+
+    def test_lf_crlf_and_no_final_newline(self):
+        raw = encode([OLD, RECORD])
+        for other in (raw, raw.replace(b"\n", b"\r\n"), raw.rstrip(b"\n")):
+            self.assertEqual(v.addition(encode([OLD]), other), RECORD)
+
+    def test_bare_cr_nul_and_duplicate_keys(self):
+        for raw in (encode([OLD]).replace(b"\n", b"\r"), b'{"schema":1,"modules":[]}\0', b'{"schema":1,"schema":1,"modules":[]}'):
+            with self.subTest(raw=raw), self.assertRaises(v.Invalid):
+                v.load_catalog(raw)
+
+    def test_refuse_non_addition(self):
+        for records in ([OLD], [RECORD], [{**OLD, "version": "0.2.0"}, RECORD], [OLD, RECORD, {**RECORD, "module_path": "Another"}]):
+            with self.subTest(records=records), self.assertRaises(v.Invalid):
+                v.addition(encode([OLD]), encode(records))
+
+    def test_duplicate_casefold(self):
+        with self.assertRaises(v.Invalid):
+            v.load_catalog(encode([RECORD, {**RECORD, "module_path": "libs/core"}]))
+
+    def test_unsafe_url_path_revision_and_unknown_key(self):
+        bad = [
+            {"repository": "https://github.com.evil.example/a/b"}, {"repository": "https://github.com/a/b.git"},
+            {"repository": "https://github.com/a/b?x=1"}, {"repository": "https://github.com/a@b/c"},
+            {"module_path": "../x"}, {"module_path": "/x"}, {"module_path": r"x\y"},
+            {"revision": "main"}, {"junk": 1}, {"version": "1.02.3"}, {"name": "name\nnew"},
+        ]
+        for change in bad:
+            with self.subTest(change=change), self.assertRaises(v.Invalid):
+                v.load_catalog(encode([{**RECORD, **change}]))
+
+    def test_submodule_metadata_valid(self):
+        api, old = fixture()
+        self.assertEqual(v.validate_pr(api, 1, HEAD, BASE, old), RECORD)
+        self.assertNotIn("/repos/" + EXTERNAL + "/git/blobs/" + SOURCE, api.calls)
+
+    def test_crlf_manifest_valid(self):
+        api, old = fixture(MANIFEST.replace(b"\n", b"\r\n"))
+        self.assertEqual(v.validate_pr(api, 1, HEAD, BASE, old), RECORD)
+
+    def test_manifest_mismatch(self):
+        for raw in (MANIFEST.replace(b"1.2.3", b"1.2.4"), MANIFEST.replace(b"Core", b"Other"), MANIFEST.replace(b"src/Main.wang", b"../Main.wang")):
+            api, old = fixture(raw)
+            with self.subTest(raw=raw), self.assertRaises(v.Invalid):
+                v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_private_or_redirected_repository(self):
+        for key, value in (("private", True), ("visibility", "private"), ("full_name", "Other/other"), ("html_url", "https://github.com/other/other")):
+            api, old = fixture()
+            api.data["/repos/" + EXTERNAL][key] = value
+            with self.subTest(key=key), self.assertRaises(v.Invalid):
+                v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_stale_base_or_head(self):
+        api, old = fixture()
+        api.data["/repos/" + v.REPO + "/git/ref/heads/main"]["object"]["sha"] = HEAD
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+        api, old = fixture()
+        api.data["/repos/" + v.REPO + "/git/commits/" + HEAD]["parents"] = [{"sha": MODULE}]
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_other_file_or_rename(self):
+        for changes in ({"filename": "README.md"}, {"status": "renamed"}, {"previous_filename": "old.json"}):
+            api, old = fixture()
+            api.data["/repos/" + v.REPO + "/pulls/1/files?per_page=2"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(v.Invalid):
+                v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_other_root_tree_or_catalog_mode(self):
+        api, old = fixture()
+        api.data["/repos/" + v.REPO + "/git/trees/" + NEXT]["tree"].append(node("other.md", SOURCE))
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+        api, old = fixture()
+        api.data["/repos/" + v.REPO + "/git/trees/" + NEXT]["tree"][0]["mode"] = "100755"
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_bad_git_blob_identity(self):
+        api, old = fixture()
+        new = encode([OLD, RECORD])
+        api.data["/repos/" + v.REPO + "/git/blobs/" + sha(new)]["content"] = base64.b64encode(b"x" * len(new)).decode()
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_symlink_and_truncated_tree(self):
+        api, old = fixture()
+        api.data["/repos/" + EXTERNAL + "/git/trees/" + SUB]["tree"][0]["mode"] = "120000"
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+        api, old = fixture()
+        api.data["/repos/" + EXTERNAL + "/git/trees/" + SUB]["truncated"] = True
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_unreachable_revision(self):
+        api, old = fixture()
+        ext = "/repos/" + EXTERNAL
+        api.data[ext + "/branches/main"]["commit"]["sha"] = HEAD
+        api.data[ext + f"/compare/{MODULE}...{HEAD}?per_page=1"] = {"merge_base_commit": {"sha": BASE}, "status": "diverged"}
+        with self.assertRaises(v.Invalid):
+            v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def rule_fixture(self):
+        rule = {"type": "required_status_checks", "parameters": {
+            "strict_required_status_checks_policy": True,
+            "required_status_checks": [{"context": "awesome-wang/catalog", "integration_id": 123}]}}
+        active = {**rule, "ruleset_id": 42, "ruleset_source_type": "Repository", "ruleset_source": v.REPO}
+        detail = {"id": 42, "source_type": "Repository", "source": v.REPO, "target": "branch",
+                  "enforcement": "active", "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+                  "bypass_actors": [], "rules": [rule]}
+        return Fake({"/apps/github-actions": {"id": 123, "slug": "github-actions"},
+                     f"/repos/{v.REPO}/rules/branches/main": [active],
+                     f"/repos/{v.REPO}/rulesets/42?includes_parents=false": detail})
+
+    def test_strict_rule_required(self):
+        api = self.rule_fixture()
+        v.require_strict_rules(api, 42, 123)
+        path = f"/repos/{v.REPO}/rules/branches/main"
+        for rule in ([], [{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy": False,"required_status_checks":[{"context":"awesome-wang/catalog", "integration_id": 123}]}}]):
+            api = self.rule_fixture()
+            api.data[path] = rule
+            with self.assertRaises(v.Invalid):
+                v.require_strict_rules(api, 42, 123)
+
+    def test_missing_wrong_or_duplicate_app_source(self):
+        path = f"/repos/{v.REPO}/rules/branches/main"
+        for checks in ([{"context": "awesome-wang/catalog"}],
+                       [{"context": "awesome-wang/catalog", "integration_id": 124}],
+                       [{"context": "awesome-wang/catalog", "integration_id": 123}, {"context": "awesome-wang/catalog", "integration_id": 123}]):
+            api = self.rule_fixture()
+            api.data[path][0]["parameters"]["required_status_checks"] = checks
+            with self.subTest(checks=checks), self.assertRaises(v.Invalid):
+                v.require_strict_rules(api, 42, 123)
+        for app in ({"id": 124, "slug": "github-actions"}, {"id": 123, "slug": "untrusted-app"}, {}):
+            api = self.rule_fixture()
+            api.data["/apps/github-actions"] = app
+            with self.subTest(app=app), self.assertRaises(v.Invalid):
+                v.require_strict_rules(api, 42, 123)
+
+    def test_bypass_missing_nonempty_or_evaluate_ruleset(self):
+        path = f"/repos/{v.REPO}/rulesets/42?includes_parents=false"
+        changes = [
+            {"bypass_actors": None},
+            {"bypass_actors": [{"actor_id": 123, "actor_type": "Integration", "bypass_mode": "always"}]},
+            {"bypass_actors": [{"actor_id": None, "actor_type": "OrganizationAdmin", "bypass_mode": "pull_request"}]},
+            {"enforcement": "evaluate"}, {"enforcement": "disabled"}, {"id": 43},
+            {"source_type": "Organization"}, {"target": "tag"},
+            {"conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}}},
+        ]
+        for change in changes:
+            api = self.rule_fixture()
+            api.data[path].update(change)
+            with self.subTest(change=change), self.assertRaises(v.Invalid):
+                v.require_strict_rules(api, 42, 123)
+        api = self.rule_fixture()
+        del api.data[path]["bypass_actors"]
+        with self.assertRaises(v.Invalid):
+            v.require_strict_rules(api, 42, 123)
+
+    def test_ruleset_detail_mismatch(self):
+        api = self.rule_fixture()
+        path = f"/repos/{v.REPO}/rulesets/42?includes_parents=false"
+        api.data[path]["rules"] = [{"type": "required_status_checks", "parameters": {
+            "strict_required_status_checks_policy": True,
+            "required_status_checks": [{"context":"awesome-wang/catalog", "integration_id":123}, {"context":"other", "integration_id":123}]}}]
+        with self.assertRaises(v.Invalid):
+            v.require_strict_rules(api, 42, 123)
+
+    def test_canary_authority_exact_and_unset(self):
+        for setting in ("", "true", f"canary:2:{HEAD}:{BASE}", f"canary:1:{BASE}:{BASE}", f"canary:1:{HEAD}:{HEAD}"):
+            with self.subTest(setting=setting), self.assertRaises(v.Invalid):
+                v.merge_authority(1, HEAD, BASE, setting)
+        v.merge_authority(1, HEAD, BASE, f"canary:1:{HEAD}:{BASE}")
+        v.merge_authority(1, HEAD, BASE, "enabled")
+        for value in (None, "", "-1", "01", "1.2", "1\n"):
+            with self.subTest(value=value), self.assertRaises(v.Invalid):
+                v.positive_id(value)
+
+    def test_native_json_header_and_status_actor(self):
+        api = object.__new__(v.GitHub)
+        api.token = "fixture-token"
+        api.opener = MagicMock()
+        response = api.opener.open.return_value.__enter__.return_value
+        response.read.return_value = b'{"merged":true,"sha":"' + MODULE.encode() + b'"}'
+        self.assertEqual(api.merge(1, HEAD), MODULE)
+        request = api.opener.open.call_args.args[0]
+        self.assertEqual(request.get_method(), "PUT")
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(json.loads(request.data), {"sha": HEAD, "merge_method": "merge"})
+        self.assertEqual(request.full_url, f"https://api.github.com/repos/{v.REPO}/pulls/1/merge")
+        api._request = Mock(return_value={"state":"success","context":"awesome-wang/catalog","creator":{"login":"github-actions[bot]"}})
+        api.publish_validated_status(HEAD)
+        api._request.return_value["creator"]["login"] = "untrusted"
+        with self.assertRaises(v.Invalid):
+            api.publish_validated_status(HEAD)
+
+    def test_native_api_merge_exact_head_and_no_redirect(self):
+        api = object.__new__(v.GitHub)
+        api._request = Mock(return_value={"merged": True, "sha": MODULE})
+        self.assertEqual(api.merge(1, HEAD), MODULE)
+        api._request.assert_called_once_with(f"/repos/{v.REPO}/pulls/1/merge", method="PUT", payload={"sha": HEAD, "merge_method": "merge"})
+        with self.assertRaises(v.Invalid):
+            v.NoRedirect().redirect_request(None, None, 302, "", {}, "https://elsewhere.example/")
