@@ -252,6 +252,49 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(v.Invalid):
             v.require_strict_rules(api, 42, 123)
 
+    def test_fixed_rule_refusal_categories_no_remote_values(self):
+        detail = f"/repos/{v.REPO}/rulesets/42?includes_parents=false"
+        active = f"/repos/{v.REPO}/rules/branches/main"
+        cases = [
+            ("/apps/github-actions", {"id": 124, "slug": "private-fixture"}, "E_RULE_APP_IDENTITY"),
+            (active, [], "E_RULE_ACTIVE_STRICT_SOURCE"),
+            (active, {}, "E_RULE_EFFECTIVE_LIST"),
+        ]
+        for path, value, code in cases:
+            api = self.rule_fixture()
+            api.data[path] = value
+            with self.subTest(code=code), self.assertRaises(v.RuleRefusal) as exc:
+                v.require_strict_rules(api, 42, 123)
+            self.assertEqual(exc.exception.code, code)
+            self.assertEqual(str(exc.exception), code)
+        for changes, code in (({"bypass_actors": None}, "E_RULE_BYPASS_METADATA_UNAVAILABLE"),
+                              ({"bypass_actors": [{"actor_id": 99, "actor_type": "User"}]}, "E_RULE_BYPASS_CONFIGURED"),
+                              ({"enforcement": "evaluate"}, "E_RULESET_IDENTITY"),
+                              ({"conditions": {}}, "E_RULESET_SCOPE"),
+                              ({"rules": None}, "E_RULESET_RULES_UNAVAILABLE")):
+            api = self.rule_fixture()
+            api.data[detail].update(changes)
+            with self.subTest(code=code), self.assertRaises(v.RuleRefusal) as exc:
+                v.require_strict_rules(api, 42, 123)
+            self.assertEqual(exc.exception.code, code)
+        api = self.rule_fixture()
+        del api.data[detail]["bypass_actors"]
+        with self.assertRaises(v.RuleRefusal) as exc:
+            v.require_strict_rules(api, 42, 123)
+        self.assertEqual(exc.exception.code, "E_RULE_BYPASS_METADATA_UNAVAILABLE")
+        for path, code in (("/apps/github-actions", "E_RULE_APP_API_UNAVAILABLE"),
+                           (active, "E_RULE_EFFECTIVE_API_UNAVAILABLE"),
+                           (detail, "E_RULESET_API_UNAVAILABLE")):
+            api = self.rule_fixture()
+            del api.data[path]
+            with self.subTest(code=code), self.assertRaises(v.RuleRefusal) as exc:
+                v.require_strict_rules(api, 42, 123)
+            self.assertEqual(exc.exception.code, code)
+        api = self.rule_fixture()
+        with self.assertRaises(v.RuleRefusal) as exc:
+            v.require_strict_rules(api, 0, 123)
+        self.assertEqual(exc.exception.code, "E_RULE_SETUP_IDS")
+
     def test_ruleset_detail_mismatch(self):
         api = self.rule_fixture()
         path = f"/repos/{v.REPO}/rulesets/42?includes_parents=false"
@@ -276,18 +319,57 @@ class CatalogTests(unittest.TestCase):
         api.token = "fixture-token"
         api.opener = MagicMock()
         response = api.opener.open.return_value.__enter__.return_value
-        response.read.return_value = b'{"merged":true,"sha":"' + MODULE.encode() + b'"}'
-        self.assertEqual(api.merge(1, HEAD), MODULE)
+        expected = v.status_payload(1, HEAD, BASE, 345)
+        value = {**expected, "creator": {"login": "github-actions[bot]"}}
+        response.read.return_value = json.dumps(value).encode()
+        api.publish_validated_status(1, HEAD, BASE, 345)
         request = api.opener.open.call_args.args[0]
-        self.assertEqual(request.get_method(), "PUT")
+        self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("Content-type"), "application/json")
-        self.assertEqual(json.loads(request.data), {"sha": HEAD, "merge_method": "merge"})
-        self.assertEqual(request.full_url, f"https://api.github.com/repos/{v.REPO}/pulls/1/merge")
-        api._request = Mock(return_value={"state":"success","context":"awesome-wang/catalog","creator":{"login":"github-actions[bot]"}})
-        api.publish_validated_status(HEAD)
-        api._request.return_value["creator"]["login"] = "untrusted"
+        self.assertEqual(json.loads(request.data), expected)
+        self.assertEqual(request.full_url, f"https://api.github.com/repos/{v.REPO}/statuses/{HEAD}")
+        api._request = Mock(return_value={**expected, "creator": {"login": "untrusted"}})
         with self.assertRaises(v.Invalid):
-            api.publish_validated_status(HEAD)
+            api.publish_validated_status(1, HEAD, BASE, 345)
+
+    def test_status_only_runner_can_never_merge(self):
+        api = object.__new__(v.GitHub)
+        api.token = "fixture-token"
+        api.opener = MagicMock()
+        self.assertFalse(hasattr(api, "merge"))
+        with self.assertRaises(v.Invalid):
+            api._request(f"/repos/{v.REPO}/pulls/1/merge", method="PUT", payload={"sha": HEAD})
+        api.opener.open.assert_not_called()
+
+    def test_invalid_status_job_never_publishes(self):
+        from unittest.mock import patch
+        env = {"GITHUB_EVENT_NAME":"workflow_dispatch", "GITHUB_REF":"refs/heads/main",
+               "GITHUB_SHA":BASE, "GITHUB_REPOSITORY":v.REPO, "GH_TOKEN":"fixture-token",
+               "AWESOME_WANG_SCAN_MODE":f"canary:1:{HEAD}:{BASE}",
+               "AWESOME_WANG_RULESET_ID":"42", "AWESOME_WANG_ACTIONS_APP_ID":"123",
+               "AWESOME_WANG_SELECTED_NUMBER":"1", "AWESOME_WANG_SELECTED_HEAD":HEAD,
+               "AWESOME_WANG_SELECTED_BASE":BASE, "GITHUB_RUN_ID":"345"}
+        api = Mock()
+        with patch.object(v.os, "environ", env), patch.object(v, "GitHub", return_value=api), \
+             patch.object(v.Path, "read_bytes", return_value=encode([OLD])), \
+             patch.object(v.argparse.ArgumentParser, "parse_args", return_value=Mock(mode="status")), \
+             patch.object(v, "validate_pr", side_effect=v.Invalid("invalid candidate")):
+            with self.assertRaises(v.Invalid):
+                v.run()
+        api.publish_validated_status.assert_not_called()
+
+    def test_status_rule_missing_bypass_is_not_merge_authority(self):
+        detail = f"/repos/{v.REPO}/rulesets/42?includes_parents=false"
+        api = self.rule_fixture()
+        del api.data[detail]["bypass_actors"]
+        v.require_status_rule(api, 42, 123)
+        with self.assertRaises(v.RuleRefusal) as exc:
+            v.require_strict_rules(api, 42, 123)
+        self.assertEqual(exc.exception.code, "E_RULE_BYPASS_METADATA_UNAVAILABLE")
+        api = self.rule_fixture()
+        api.data[detail]["bypass_actors"] = [{"actor_id": 99}]
+        with self.assertRaises(v.RuleRefusal):
+            v.require_status_rule(api, 42, 123)
 
     def test_trusted_schedule_and_manual_canary_modes(self):
         canary = f"canary:1:{HEAD}:{BASE}"
@@ -407,10 +489,6 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaises(v.Invalid):
                 v.write_selection("fixture-output", (1, HEAD + "\nEVIL=x"), BASE)
 
-    def test_native_api_merge_exact_head_and_no_redirect(self):
-        api = object.__new__(v.GitHub)
-        api._request = Mock(return_value={"merged": True, "sha": MODULE})
-        self.assertEqual(api.merge(1, HEAD), MODULE)
-        api._request.assert_called_once_with(f"/repos/{v.REPO}/pulls/1/merge", method="PUT", payload={"sha": HEAD, "merge_method": "merge"})
+    def test_no_redirect(self):
         with self.assertRaises(v.Invalid):
             v.NoRedirect().redirect_request(None, None, 302, "", {}, "https://elsewhere.example/")

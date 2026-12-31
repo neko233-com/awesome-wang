@@ -38,6 +38,37 @@ class ApiMissing(Invalid):
     pass
 
 
+# Fixed operator diagnostics only; never interpolate remote values or errors.
+RULE_REFUSAL_CODES = frozenset({
+    "E_RULE_SETUP_IDS", "E_RULE_APP_API_UNAVAILABLE", "E_RULE_APP_IDENTITY",
+    "E_RULE_EFFECTIVE_API_UNAVAILABLE", "E_RULE_EFFECTIVE_LIST",
+    "E_RULE_ACTIVE_STRICT_SOURCE", "E_RULESET_API_UNAVAILABLE",
+    "E_RULESET_IDENTITY", "E_RULESET_SCOPE", "E_RULE_BYPASS_METADATA_UNAVAILABLE",
+    "E_RULE_BYPASS_CONFIGURED", "E_RULESET_RULES_UNAVAILABLE", "E_RULESET_PARAMETERS_MISMATCH",
+})
+
+
+class RuleRefusal(Invalid):
+    def __init__(self, code):
+        if code not in RULE_REFUSAL_CODES:
+            raise RuntimeError("unknown internal rule refusal code")
+        super().__init__(code)
+        self.code = code
+
+
+def require_rule(ok, code):
+    if not ok:
+        raise RuleRefusal(code)
+
+
+def rule_get(api, path, code):
+    try:
+        return api.get(path)
+    except (Invalid, ApiUnavailable, ValueError, TypeError, KeyError, OSError):
+        # Fixed endpoint-specific category; no response/body/credential output.
+        raise RuleRefusal(code) from None
+
+
 def require(ok, reason):
     if not ok:
         raise Invalid(reason)
@@ -134,6 +165,8 @@ class GitHub:
     def _request(self, path, *, method="GET", payload=None):
         require((path.startswith("/repos/") or (path == "/apps/github-actions" and method == "GET"))
                 and "://" not in path and "\\" not in path and "\n" not in path, "API path")
+        # Public runner can only read or publish an exact catalog status, never merge.
+        require(method == "GET" or (method == "POST" and re.fullmatch(f"/repos/{REPO}/statuses/[0-9a-f]{{40}}", path)), "status-only API method")
         request = urllib.request.Request("https://api.github.com" + path, method=method,
             headers={"Accept": "application/vnd.github+json", "Authorization": "Bearer " + self.token,
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "awesome-wang-validator/1",
@@ -151,20 +184,20 @@ class GitHub:
     def get(self, path):
         return self._request(path)
 
-    def publish_validated_status(self, head):
-        result = self._request(f"/repos/{REPO}/statuses/{full_sha(head)}", method="POST",
-                               payload={"state": "success", "context": "awesome-wang/catalog",
-                                        "description": "Trusted metadata-only catalog validation passed"})
-        require(result.get("state") == "success" and result.get("context") == "awesome-wang/catalog"
-                and result.get("creator", {}).get("login") == "github-actions[bot]", "status creator or state not accepted")
+    def publish_validated_status(self, number, head, base, run_id):
+        status = status_payload(number, head, base, run_id)
+        result = self._request(f"/repos/{REPO}/statuses/{full_sha(head)}", method="POST", payload=status)
+        require(all(result.get(k) == value for k, value in status.items())
+                and result.get("creator", {}).get("login") == "github-actions[bot]", "status creator or payload not accepted")
 
-    def merge(self, number, head):
-        full_sha(head)
-        require(type(number) is int and number > 0, "PR number")
-        result = self._request(f"/repos/{REPO}/pulls/{number}/merge", method="PUT",
-                               payload={"sha": head, "merge_method": "merge"})
-        require(isinstance(result, dict) and result.get("merged") is True, "GitHub did not merge")
-        return full_sha(result.get("sha"))
+
+def status_payload(number, head, base, run_id):
+    require(type(number) is int and 0 < number < 10**15 and type(run_id) is int and 0 < run_id < 10**15,
+            "status number or run identity")
+    head, base = full_sha(head), full_sha(base)
+    return {"state": "success", "context": "awesome-wang/catalog",
+            "description": f"Validated PR {number} head {head} base {base}",
+            "target_url": f"https://github.com/{REPO}/actions/runs/{run_id}"}
 
 
 def blob(api, repo, sha, limit):
@@ -293,16 +326,17 @@ def merge_authority(number, head, base, setting):
             "automatic merge is not activated for this exact PR")
 
 
-def require_strict_rules(api, ruleset_id, actions_app_id):
-    require(type(ruleset_id) is int and ruleset_id > 0 and type(actions_app_id) is int and actions_app_id > 0,
-            "verified setup IDs required")
+def read_rule_metadata(api, ruleset_id, actions_app_id):
+    require_rule(type(ruleset_id) is int and ruleset_id > 0 and type(actions_app_id) is int and actions_app_id > 0,
+                 "E_RULE_SETUP_IDS")
     # Fixed, public GitHub App slug; never derive an API path from PR contents.
-    app = api.get("/apps/github-actions")
-    require(type(app.get("id")) is int and app["id"] == actions_app_id and app.get("slug") == "github-actions",
-            "unexpected GitHub Actions app identity")
+    app = rule_get(api, "/apps/github-actions", "E_RULE_APP_API_UNAVAILABLE")
+    require_rule(isinstance(app, dict) and type(app.get("id")) is int
+                 and app["id"] == actions_app_id and app.get("slug") == "github-actions",
+                 "E_RULE_APP_IDENTITY")
     base = f"/repos/{REPO}"
-    active = api.get(base + f"/rules/branches/{MAIN}")
-    require(isinstance(active, list), "active rules unavailable")
+    active = rule_get(api, base + f"/rules/branches/{MAIN}", "E_RULE_EFFECTIVE_API_UNAVAILABLE")
+    require_rule(isinstance(active, list), "E_RULE_EFFECTIVE_LIST")
 
     def exact_check(rule):
         if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
@@ -320,22 +354,38 @@ def require_strict_rules(api, ruleset_id, actions_app_id):
     matches = [r for r in active if exact_check(r) and type(r.get("ruleset_id")) is int
                and r["ruleset_id"] == ruleset_id and r.get("ruleset_source_type") == "Repository"
                and r.get("ruleset_source") == REPO]
-    require(len(matches) == 1, "active exact app-pinned strict rule not proven")
-    detail = api.get(base + f"/rulesets/{ruleset_id}?includes_parents=false")
-    require(type(detail.get("id")) is int and detail["id"] == ruleset_id and detail.get("source_type") == "Repository"
-            and detail.get("source") == REPO and detail.get("target") == "branch" and detail.get("enforcement") == "active",
-            "ruleset identity or active enforcement not proven")
-    require(detail.get("conditions") == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
-            "ruleset must target exactly main")
+    require_rule(len(matches) == 1, "E_RULE_ACTIVE_STRICT_SOURCE")
+    detail = rule_get(api, base + f"/rulesets/{ruleset_id}?includes_parents=false", "E_RULESET_API_UNAVAILABLE")
+    require_rule(isinstance(detail, dict) and type(detail.get("id")) is int and detail["id"] == ruleset_id
+                 and detail.get("source_type") == "Repository" and detail.get("source") == REPO
+                 and detail.get("target") == "branch" and detail.get("enforcement") == "active",
+                 "E_RULESET_IDENTITY")
+    require_rule(detail.get("conditions") == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+                 "E_RULESET_SCOPE")
+    declared = detail.get("rules")
+    require_rule(isinstance(declared, list), "E_RULESET_RULES_UNAVAILABLE")
+    matching = [r for r in declared if exact_check(r)]
+    require_rule(len(matching) == 1 and matching[0]["parameters"] == matches[0]["parameters"],
+                 "E_RULESET_PARAMETERS_MISMATCH")
+    return detail
+
+
+def require_status_rule(api, ruleset_id, actions_app_id):
+    detail = read_rule_metadata(api, ruleset_id, actions_app_id)
+    # Status is a metadata proof, NOT merge approval. Known configured bypass
+    # refuses; the runner may lack visibility and has no merge capability.
+    if "bypass_actors" in detail:
+        require_rule(isinstance(detail["bypass_actors"], list), "E_RULE_BYPASS_METADATA_UNAVAILABLE")
+        require_rule(detail["bypass_actors"] == [], "E_RULE_BYPASS_CONFIGURED")
+
+
+def require_strict_rules(api, ruleset_id, actions_app_id):
+    detail = read_rule_metadata(api, ruleset_id, actions_app_id)
     # GitHub omits bypass_actors unless the caller may write this ruleset. Missing
     # is NOT equivalent to empty; no admin PAT, custom bypass or elevated token.
-    require("bypass_actors" in detail and isinstance(detail["bypass_actors"], list)
-            and detail["bypass_actors"] == [], "ruleset bypass actors are not proven empty")
-    declared = detail.get("rules")
-    require(isinstance(declared, list), "ruleset rules unavailable")
-    matching = [r for r in declared if exact_check(r)]
-    require(len(matching) == 1 and matching[0]["parameters"] == matches[0]["parameters"],
-            "declared and active ruleset parameters differ")
+    require_rule("bypass_actors" in detail and isinstance(detail["bypass_actors"], list),
+                 "E_RULE_BYPASS_METADATA_UNAVAILABLE")
+    require_rule(detail["bypass_actors"] == [], "E_RULE_BYPASS_CONFIGURED")
 
 def trusted_run(event, ref, sha, repository_name, setting):
     require(repository_name == REPO and ref == "refs/heads/main", "trusted default branch only")
@@ -405,9 +455,9 @@ def write_selection(path, choice, base):
 
 def run():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["validate", "merge"])
+    parser.add_argument("mode", choices=["validate", "status"])
     args = parser.parse_args()
-    setting = os.environ.get("AWESOME_WANG_AUTOMERGE", "")
+    setting = os.environ.get("AWESOME_WANG_SCAN_MODE", "")
     base = trusted_run(os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("GITHUB_REF"),
                        os.environ.get("GITHUB_SHA"), os.environ.get("GITHUB_REPOSITORY"), setting)
     api = GitHub(os.environ["GH_TOKEN"])
@@ -428,21 +478,23 @@ def run():
     actions_app_id = positive_id(os.environ.get("AWESOME_WANG_ACTIONS_APP_ID"))
     record = validate_pr(api, n, head, base, raw)
     print("Metadata verified:", record["repository"], record["module_path"], record["revision"])
-    require_strict_rules(api, ruleset_id, actions_app_id)
-    api.publish_validated_status(head)
-    require_strict_rules(api, ruleset_id, actions_app_id)
-    # Recheck live PR and ref immediately before standard protected merge;
-    # GitHub atomically guards the exact HEAD and enforces strict base status.
+    require_status_rule(api, ruleset_id, actions_app_id)
+    # A fresh exact head status is validation evidence only. It never merges.
+    # The separately authorized owner revalidates and proves no bypass live.
     pr = api.get(f"/repos/{REPO}/pulls/{n}")
     ref = api.get(f"/repos/{REPO}/git/ref/heads/{MAIN}")
     require(pr.get("state") == "open" and pr.get("draft") is False and pr["head"]["sha"] == head
             and pr["base"]["sha"] == base and ref["object"]["sha"] == base, "PR or main advanced")
-    print("Merged:", api.merge(n, head))
+    run_id = positive_id(os.environ.get("GITHUB_RUN_ID"))
+    api.publish_validated_status(n, head, base, run_id)
+    print("Exact-head metadata status published; owner merge verification remains separate.")
 
 
 if __name__ == "__main__":
     try:
         run()
+    except RuleRefusal as exc:
+        raise SystemExit("Catalog check failed; manual review required (" + exc.code + ").") from None
     except (Invalid, ApiUnavailable, ValueError, KeyError, TypeError, OSError) as exc:
         # Fixed diagnostics only: never print remote bodies, request tokens, or untrusted content.
         raise SystemExit("Catalog check failed; manual review required (" + type(exc).__name__ + ").") from None

@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   validate:
-    if: ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.AWESOME_WANG_AUTOMERGE == 'enabled') || (github.event_name == 'workflow_dispatch' && startsWith(vars.AWESOME_WANG_AUTOMERGE, 'canary:'))) }}
+    if: ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.AWESOME_WANG_SCAN_MODE == 'enabled') || (github.event_name == 'workflow_dispatch' && startsWith(vars.AWESOME_WANG_SCAN_MODE, 'canary:'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -33,16 +33,16 @@ jobs:
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
-          AWESOME_WANG_AUTOMERGE: ${{ vars.AWESOME_WANG_AUTOMERGE }}
+          AWESOME_WANG_SCAN_MODE: ${{ vars.AWESOME_WANG_SCAN_MODE }}
         run: python3 -I -B scripts/validate_catalog.py validate
-  merge:
+  status:
     if: ${{ needs.validate.outputs.number != '' }}
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
       statuses: write
     steps:
       - name: Checkout exact trusted default branch only
@@ -50,13 +50,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Revalidate and request protected merge
+      - name: Revalidate and publish exact catalog status
         env:
           GH_TOKEN: ${{ github.token }}
-          AWESOME_WANG_AUTOMERGE: ${{ vars.AWESOME_WANG_AUTOMERGE }}
+          AWESOME_WANG_SCAN_MODE: ${{ vars.AWESOME_WANG_SCAN_MODE }}
           AWESOME_WANG_RULESET_ID: ${{ vars.AWESOME_WANG_RULESET_ID }}
           AWESOME_WANG_ACTIONS_APP_ID: ${{ vars.AWESOME_WANG_ACTIONS_APP_ID }}
           AWESOME_WANG_SELECTED_NUMBER: ${{ needs.validate.outputs.number }}
           AWESOME_WANG_SELECTED_HEAD: ${{ needs.validate.outputs.head }}
           AWESOME_WANG_SELECTED_BASE: ${{ needs.validate.outputs.base }}
-        run: python3 -I -B scripts/validate_catalog.py merge
+        run: python3 -I -B scripts/validate_catalog.py status
