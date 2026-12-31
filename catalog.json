@@ -23,6 +23,13 @@
       "version": "0.33.0"
     },
     {
+      "repository": "https://github.com/neko233-com/wang-json",
+      "module_path": ".",
+      "revision": "773cb30ac82968053c8108b3193bffce6f522b84",
+      "name": "wang-json",
+      "version": "0.2.0"
+    },
+    {
       "repository": "https://github.com/neko233-com/wang-kcp",
       "module_path": ".",
       "revision": "df070ff047aaf237c48ae6af52c8a3f482fdeea8",
