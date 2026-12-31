@@ -1,0 +1,53 @@
+name: Catalog admission
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: awesome-wang-catalog-admission-main
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: ${{ github.event.pull_request.draft == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout exact trusted base only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Validate exact PR metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/validate_catalog.py validate
+  merge:
+    if: ${{ vars.AWESOME_WANG_AUTOMERGE != '' }}
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Checkout exact trusted base only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Revalidate and request protected merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AWESOME_WANG_AUTOMERGE: ${{ vars.AWESOME_WANG_AUTOMERGE }}
+          AWESOME_WANG_RULESET_ID: ${{ vars.AWESOME_WANG_RULESET_ID }}
+          AWESOME_WANG_ACTIONS_APP_ID: ${{ vars.AWESOME_WANG_ACTIONS_APP_ID }}
+        run: python3 -I -B scripts/validate_catalog.py merge
