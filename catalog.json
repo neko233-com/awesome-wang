@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "modules": [
+    {
+      "repository": "https://github.com/neko233-com/wang-audio",
+      "module_path": ".",
+      "revision": "b576f49ede84609c6273588b398f327085bf2a5e",
+      "name": "wang-audio",
+      "version": "0.27.0"
+    },
+    {
+      "repository": "https://github.com/neko233-com/wang-av",
+      "module_path": ".",
+      "revision": "e09f2350dccfcb52872012ab46d10dac6a2ac03f",
+      "name": "wang-av",
+      "version": "0.15.0"
+    },
+    {
+      "repository": "https://github.com/neko233-com/wang-image",
+      "module_path": ".",
+      "revision": "45932eb9b57f0c6e86a33eb52150051ea1cd19fc",
+      "name": "wang-image",
+      "version": "0.33.0"
+    },
+    {
+      "repository": "https://github.com/neko233-com/wang-kcp",
+      "module_path": ".",
+      "revision": "df070ff047aaf237c48ae6af52c8a3f482fdeea8",
+      "name": "kcp",
+      "version": "0.3.0"
+    },
+    {
+      "repository": "https://github.com/neko233-com/wang-s3",
+      "module_path": ".",
+      "revision": "17bdbcb516e5db39ee1afc16710af50414fdfd17",
+      "name": "wang-s3",
+      "version": "0.1.0"
+    }
+  ]
+}
