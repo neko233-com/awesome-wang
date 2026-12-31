@@ -56,21 +56,21 @@ class Fake:
         return self.data[path]
 
 
-def fixture(manifest=MANIFEST, old=None, new=None):
+def fixture(manifest=MANIFEST, old=None, new=None, number=1, head=HEAD):
     old = encode([OLD]) if old is None else old
     new = encode([OLD, RECORD]) if new is None else new
     repo = "/repos/" + v.REPO
     ext = "/repos/" + EXTERNAL
-    pr = {"number": 1, "state": "open", "draft": False, "merged": False, "changed_files": 1, "commits": 1,
-          "base": {"repo": {"full_name": v.REPO}, "ref": "main", "sha": BASE}, "head": {"sha": HEAD}}
+    pr = {"number": number, "state": "open", "draft": False, "merged": False, "changed_files": 1, "commits": 1,
+          "base": {"repo": {"full_name": v.REPO}, "ref": "main", "sha": BASE}, "head": {"sha": head, "repo": {"private": False, "full_name": "ExampleOrg/awesome-wang"}}}
     records = {
-        repo + "/pulls/1": pr,
+        repo + f"/pulls/{number}": pr,
         repo + "/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"sha": BASE}},
         repo + "/git/commits/" + BASE: {"sha": BASE, "tree": {"sha": ROOT}},
-        repo + "/git/commits/" + HEAD: {"sha": HEAD, "tree": {"sha": NEXT}, "parents": [{"sha": BASE}]},
+        repo + "/git/commits/" + head: {"sha": head, "tree": {"sha": NEXT}, "parents": [{"sha": BASE}]},
         repo + "/git/trees/" + ROOT: remote_tree(ROOT, node(v.CATALOG, sha(old))),
         repo + "/git/trees/" + NEXT: remote_tree(NEXT, node(v.CATALOG, sha(new))),
-        repo + "/pulls/1/files?per_page=2": [{"filename": v.CATALOG, "status": "modified", "sha": sha(new)}],
+        repo + f"/pulls/{number}/files?per_page=2": [{"filename": v.CATALOG, "status": "modified", "sha": sha(new)}],
         repo + "/git/blobs/" + sha(new): remote_blob(new),
         ext: {"full_name": EXTERNAL, "html_url": URL, "private": False, "visibility": "public",
               "archived": False, "disabled": False, "default_branch": "main"},
@@ -288,6 +288,124 @@ class CatalogTests(unittest.TestCase):
         api._request.return_value["creator"]["login"] = "untrusted"
         with self.assertRaises(v.Invalid):
             api.publish_validated_status(HEAD)
+
+    def test_trusted_schedule_and_manual_canary_modes(self):
+        canary = f"canary:1:{HEAD}:{BASE}"
+        self.assertEqual(v.trusted_run("schedule", "refs/heads/main", BASE, v.REPO, "enabled"), BASE)
+        self.assertEqual(v.trusted_run("workflow_dispatch", "refs/heads/main", BASE, v.REPO, canary), BASE)
+        for event, ref, setting in (("pull_request", "refs/heads/main", "enabled"),
+                                    ("pull_request_target", "refs/heads/main", "enabled"),
+                                    ("workflow_run", "refs/heads/main", "enabled"),
+                                    ("schedule", "refs/heads/main", canary),
+                                    ("workflow_dispatch", "refs/heads/main", "enabled"),
+                                    ("schedule", "refs/heads/other", "enabled"),
+                                    ("schedule", "refs/heads/main", "")):
+            with self.subTest(event=event, ref=ref, setting=setting), self.assertRaises(v.Invalid):
+                v.trusted_run(event, ref, BASE, v.REPO, setting)
+
+    def test_exact_canary_is_not_discovered_or_reselected(self):
+        api, old = fixture()
+        self.assertEqual(v.select_pr(api, BASE, f"canary:1:{HEAD}:{BASE}", old, 0), (1, HEAD))
+        self.assertNotIn(f"/repos/{v.REPO}/pulls?state=open&base=main&sort=created&direction=asc&per_page=100", api.calls)
+        with self.assertRaises(v.Invalid):
+            v.select_pr(api, BASE, f"canary:1:{HEAD}:{HEAD}", old, 0)
+
+    def test_hourly_deterministic_rotation_one_candidate_and_no_state(self):
+        from unittest.mock import patch
+        path = f"/repos/{v.REPO}/pulls?state=open&base=main&sort=created&direction=asc&per_page=100"
+        rows = [{"number": n, "state": "open", "draft": False,
+                 "base": {"sha": BASE}, "head": {"sha": HEAD}} for n in range(1, 42)]
+        api = Fake({path: rows})
+        def check(_api, number, _head, _base, _raw):
+            if number not in (2, 22, 41):
+                raise v.Invalid("inadmissible")
+        with patch.object(v, "validate_pr", side_effect=check) as verify:
+            self.assertEqual(v.select_pr(api, BASE, "enabled", encode([OLD]), 0), (2, HEAD))
+            self.assertEqual(v.select_pr(api, BASE, "enabled", encode([OLD]), 1), (22, HEAD))
+            self.assertEqual(v.select_pr(api, BASE, "enabled", encode([OLD]), 2), (41, HEAD))
+            self.assertEqual(v.select_pr(api, BASE, "enabled", encode([OLD]), 3), (2, HEAD))
+            self.assertEqual([c.args[1] for c in verify.call_args_list], [1, 2, 21, 22, 41, 1, 2])
+        self.assertEqual(api.calls, [path] * 4)
+
+    def test_scan_global_api_failure_stops_no_retry(self):
+        from unittest.mock import patch
+        path = f"/repos/{v.REPO}/pulls?state=open&base=main&sort=created&direction=asc&per_page=100"
+        api = Fake({path: [{"number": n, "state":"open", "draft":False, "base":{"sha": BASE}, "head":{"sha":HEAD}} for n in (1,2)]})
+        with patch.object(v, "validate_pr", side_effect=v.ApiUnavailable("rate limit")) as verify:
+            with self.assertRaises(v.ApiUnavailable):
+                v.select_pr(api, BASE, "enabled", encode([OLD]), 0)
+            self.assertEqual(verify.call_count, 1)
+
+    def test_malformed_untrusted_content_does_not_starve_valid_pr(self):
+        from unittest.mock import patch
+        import sys
+        prior_limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(4300)
+        self.addCleanup(sys.set_int_max_str_digits, prior_limit)
+        huge_toml = MANIFEST + b"extra = " + b"9" * 4301 + b"\n"
+        self.assertLess(len(huge_toml), v.MAX_MANIFEST)
+        with self.assertRaises(ValueError) as oversized:
+            v.tomllib.loads(huge_toml.decode())
+        self.assertIs(type(oversized.exception), ValueError)
+        path = f"/repos/{v.REPO}/pulls?state=open&base=main&sort=created&direction=asc&per_page=100"
+        good_head = "b" * 40
+        rows = [{"number": n, "state": "open", "draft": False,
+                 "base": {"sha": BASE}, "head": {"sha": h}} for n, h in ((1, HEAD), (2, good_head))]
+        invalids = [
+            {"new": b'{"schema":1,"modules":['},
+            {"new": b'{"schema":1,"modules":["\xff"]}'},
+            {"manifest": b'[package\nname = "Core"'},
+            {"manifest": b'[package]\nname = "\xff"\n'},
+            {"manifest": huge_toml},
+        ]
+        original = v.validate_pr
+        for invalid in invalids:
+            bad, raw = fixture(**invalid)
+            good, _ = fixture(number=2, head=good_head)
+            # Separate complete API fixtures model two independent candidates;
+            # both run the actual validator/content parser, not mock results.
+            calls = []
+            def validate(_api, number, head, base, trusted):
+                calls.append(number)
+                return original(bad if number == 1 else good, number, head, base, trusted)
+            with self.subTest(invalid=invalid), patch.object(v, "validate_pr", side_effect=validate):
+                self.assertEqual(v.select_pr(Fake({path: rows}), BASE, "enabled", raw, 0), (2, good_head))
+                self.assertEqual(calls, [1, 2])
+
+    def test_invalid_trusted_source_stops_before_api(self):
+        api = Fake({})
+        for raw in (b'{"schema":1,"modules":[', b'{"schema":1,"schema":1,"modules":[]}', b'\xff'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                v.select_pr(api, BASE, "enabled", raw, 0)
+        self.assertEqual(api.calls, [])
+
+    def test_api_json_decode_failure_is_not_candidate_invalid(self):
+        from unittest.mock import patch
+        path = f"/repos/{v.REPO}/pulls?state=open&base=main&sort=created&direction=asc&per_page=100"
+        rows = [{"number": n, "state": "open", "draft": False,
+                 "base": {"sha": BASE}, "head": {"sha": HEAD}} for n in (1, 2)]
+        api = Fake({path: rows})
+        with patch.object(v, "validate_pr", side_effect=json.JSONDecodeError("API", "{", 0)) as verify:
+            with self.assertRaises(json.JSONDecodeError):
+                v.select_pr(api, BASE, "enabled", encode([OLD]), 0)
+            self.assertEqual(verify.call_count, 1)
+
+    def test_private_or_missing_head_repository_refused(self):
+        for repo in (None, {"private": True, "full_name": "A/private"}, {"full_name": "A/unknown"}):
+            api, old = fixture()
+            api.data["/repos/" + v.REPO + "/pulls/1"]["head"]["repo"] = repo
+            with self.subTest(repo=repo), self.assertRaises(v.Invalid):
+                v.validate_pr(api, 1, HEAD, BASE, old)
+
+    def test_no_untrusted_output_injection(self):
+        from unittest.mock import patch, mock_open
+        output = mock_open()
+        with patch.object(v.Path, "open", output):
+            v.write_selection("fixture-output", (1, HEAD), BASE)
+            output().write.assert_called_once_with(f"number=1\nhead={HEAD}\nbase={BASE}\n")
+        with patch.object(v.Path, "open", output):
+            with self.assertRaises(v.Invalid):
+                v.write_selection("fixture-output", (1, HEAD + "\nEVIL=x"), BASE)
 
     def test_native_api_merge_exact_head_and_no_redirect(self):
         api = object.__new__(v.GitHub)

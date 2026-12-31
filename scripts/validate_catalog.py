@@ -2,6 +2,7 @@
 """Validate metadata only. Never execute code from catalog repositories."""
 import argparse
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -26,6 +27,14 @@ FIELDS = {"repository", "module_path", "revision", "name", "version"}
 
 
 class Invalid(ValueError):
+    pass
+
+
+class ApiUnavailable(RuntimeError):
+    pass
+
+
+class ApiMissing(Invalid):
     pass
 
 
@@ -99,7 +108,14 @@ def load_catalog(raw):
 
 
 def addition(before, after):
-    old, new = load_catalog(before), load_catalog(after)
+    old = load_catalog(before)  # Trusted default-branch bytes: parse failures stop the scan.
+    try:
+        new = load_catalog(after)
+    except Invalid:
+        raise
+    except (ValueError, RecursionError):
+        # Only submitted catalog bytes are normalized to an inadmissible PR.
+        raise Invalid("malformed submitted catalog") from None
     require(len(new) == len(old) + 1 and all(new.get(k) == value for k, value in old.items()), "only one addition permitted")
     return next(value for k, value in new.items() if k not in old)
 
@@ -127,7 +143,9 @@ class GitHub:
             with self.opener.open(request, timeout=15) as response:
                 raw = response.read(MAX_API + 1)
         except urllib.error.HTTPError as exc:
-            raise Invalid(f"GitHub API HTTP {exc.code}; manual review required") from None
+            if exc.code == 404:
+                raise ApiMissing("GitHub resource not found; manual review required") from None
+            raise ApiUnavailable(f"GitHub API HTTP {exc.code}; manual review required") from None
         return json_text(raw, MAX_API)
 
     def get(self, path):
@@ -214,7 +232,15 @@ def verify_module(api, record):
     root = full_sha(commit["tree"]["sha"])
     parts = safe_path(record["module_path"], root=True)
     manifest_sha = tree_file(api, repo, root, parts + ["wang.toml"])
-    manifest = tomllib.loads(text(blob(api, repo, manifest_sha, MAX_MANIFEST), MAX_MANIFEST))
+    manifest_bytes = blob(api, repo, manifest_sha, MAX_MANIFEST)
+    try:
+        manifest = tomllib.loads(text(manifest_bytes, MAX_MANIFEST))
+    except Invalid:
+        raise
+    except (ValueError, RecursionError):
+        # Only the submitted module manifest is untrusted content. Blob/API
+        # failures above are not converted or retried as parser failures.
+        raise Invalid("malformed submitted module manifest") from None
     package = manifest.get("package")
     require(isinstance(package, dict) and package.get("name") == record["name"] and package.get("version") == record["version"],
             "manifest package name or version mismatch")
@@ -232,6 +258,9 @@ def validate_pr(api, number, expected_head, expected_base, trusted_catalog):
             and pr.get("merged") is False and pr.get("changed_files") == 1 and pr.get("commits") == 1, "not a fresh one-file one-commit PR")
     require(pr["base"]["repo"]["full_name"] == REPO and pr["base"]["ref"] == MAIN
             and pr["base"]["sha"] == expected_base and pr["head"]["sha"] == expected_head, "PR coordinates changed")
+    head_repo = pr["head"].get("repo")
+    require(isinstance(head_repo, dict) and head_repo.get("private") is False
+            and isinstance(head_repo.get("full_name"), str), "PR head repo must remain public")
     ref = api.get(base + "/git/ref/heads/" + MAIN)
     require(ref.get("ref") == "refs/heads/" + MAIN and ref["object"]["sha"] == expected_base, "main advanced")
     commit = api.get(base + f"/git/commits/{expected_head}")
@@ -308,45 +337,112 @@ def require_strict_rules(api, ruleset_id, actions_app_id):
     require(len(matching) == 1 and matching[0]["parameters"] == matches[0]["parameters"],
             "declared and active ruleset parameters differ")
 
-def event_identity(path):
-    event = json_text(Path(path).read_bytes(), MAX_API)
-    pr = event["pull_request"]
-    require(event.get("number") == pr.get("number") and pr["base"]["repo"]["full_name"] == REPO
-            and pr["base"]["ref"] == MAIN, "unexpected event")
-    return event["number"], full_sha(pr["head"]["sha"]), full_sha(pr["base"]["sha"])
+def trusted_run(event, ref, sha, repository_name, setting):
+    require(repository_name == REPO and ref == "refs/heads/main", "trusted default branch only")
+    full_sha(sha)
+    require((event == "schedule" and setting == "enabled")
+            or (event == "workflow_dispatch" and isinstance(setting, str) and setting.startswith("canary:")),
+            "trusted scheduled mode or explicit manual canary required")
+    return sha
+
+
+def canary_identity(setting, base):
+    if setting == "enabled":
+        return None
+    match = re.fullmatch(r"canary:([1-9][0-9]{0,14}):([0-9a-f]{40}):([0-9a-f]{40})", setting)
+    require(match and match[3] == base, "stale or invalid exact canary")
+    number, head = int(match[1]), full_sha(match[2])
+    merge_authority(number, head, base, setting)
+    return number, head
+
+
+def select_pr(api, base, setting, raw, hour_index):
+    # Prove trusted source before entering the per-candidate Invalid catch.
+    load_catalog(raw)
+    canary = canary_identity(setting, base)
+    if canary is not None:
+        n, head = canary
+        validate_pr(api, n, head, base, raw)
+        return n, head
+    # Trusted base scheduler only: rotate deterministic twenty-PR windows
+    # across the oldest hundred open PRs. One successful selection at most.
+    # No per-PR rejection statuses/comments, and no persisted privileged state.
+    path = f"/repos/{REPO}/pulls?state=open&base=main&sort=created&direction=asc&per_page=100"
+    rows = api.get(path)
+    require(isinstance(rows, list) and len(rows) <= 100, "PR listing bound")
+    require(type(hour_index) is int and hour_index >= 0, "trusted UTC scan hour")
+    if not rows:
+        return None
+    start = (hour_index % ((len(rows) + 19) // 20)) * 20
+    for row in rows[start:start + 20]:
+        if (not isinstance(row, dict) or row.get("state") != "open" or row.get("draft") is not False
+                or row.get("base", {}).get("sha") != base):
+            continue
+        number, head = row.get("number"), row.get("head", {}).get("sha")
+        if type(number) is not int or number <= 0 or not isinstance(head, str) or not SHA.fullmatch(head):
+            continue
+        try:
+            validate_pr(api, number, head, base, raw)
+        except Invalid:
+            # A specific inadmissible candidate is manual-review only; API and
+            # transport failures are not swallowed or repeated for other PRs.
+            continue
+        return number, head
+    return None
+
+
+def write_selection(path, choice, base):
+    # These outputs are produced only by trusted default-branch code; validated
+    # numeric PR and full SHAs cannot inject multiline runner commands.
+    with Path(path).open("a", encoding="ascii", newline="\n") as out:
+        if choice is None:
+            out.write("number=\nhead=\nbase=\n")
+        else:
+            number, head = choice
+            require(type(number) is int and number > 0, "PR selection number")
+            out.write(f"number={number}\nhead={full_sha(head)}\nbase={full_sha(base)}\n")
 
 
 def run():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["validate", "merge"])
     args = parser.parse_args()
-    require(os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("GITHUB_EVENT_NAME") == "pull_request_target", "trusted workflow only")
-    n, head, base = event_identity(os.environ["GITHUB_EVENT_PATH"])
-    require(os.environ.get("GITHUB_SHA") == base, "workflow is not exact trusted base")
-    if args.mode == "merge":
-        merge_authority(n, head, base, os.environ.get("AWESOME_WANG_AUTOMERGE", ""))
-        ruleset_id = positive_id(os.environ.get("AWESOME_WANG_RULESET_ID"))
-        actions_app_id = positive_id(os.environ.get("AWESOME_WANG_ACTIONS_APP_ID"))
+    setting = os.environ.get("AWESOME_WANG_AUTOMERGE", "")
+    base = trusted_run(os.environ.get("GITHUB_EVENT_NAME"), os.environ.get("GITHUB_REF"),
+                       os.environ.get("GITHUB_SHA"), os.environ.get("GITHUB_REPOSITORY"), setting)
     api = GitHub(os.environ["GH_TOKEN"])
     raw = Path(CATALOG).read_bytes()
+    if args.mode == "validate":
+        hour_index = int(datetime.now(timezone.utc).timestamp()) // 3600
+        selected = select_pr(api, base, setting, raw, hour_index)
+        write_selection(os.environ["GITHUB_OUTPUT"], selected, base)
+        print("One catalog candidate verified" if selected else "No fresh eligible catalog PR in this bounded scan")
+        return
+    # The read-only job selected this exact identity, but no artifacts or PR
+    # output are consumed as code. Revalidate all repository metadata afresh.
+    n = positive_id(os.environ.get("AWESOME_WANG_SELECTED_NUMBER"))
+    head = full_sha(os.environ.get("AWESOME_WANG_SELECTED_HEAD"))
+    require(full_sha(os.environ.get("AWESOME_WANG_SELECTED_BASE")) == base, "selected base mismatch")
+    merge_authority(n, head, base, setting)
+    ruleset_id = positive_id(os.environ.get("AWESOME_WANG_RULESET_ID"))
+    actions_app_id = positive_id(os.environ.get("AWESOME_WANG_ACTIONS_APP_ID"))
     record = validate_pr(api, n, head, base, raw)
     print("Metadata verified:", record["repository"], record["module_path"], record["revision"])
-    if args.mode == "merge":
-        require_strict_rules(api, ruleset_id, actions_app_id)
-        api.publish_validated_status(head)
-        require_strict_rules(api, ruleset_id, actions_app_id)
-        # Recheck live PR and ref immediately before standard protected merge; exact HEAD
-        # is atomically guarded by GitHub, strict rules enforce current-base status.
-        pr = api.get(f"/repos/{REPO}/pulls/{n}")
-        ref = api.get(f"/repos/{REPO}/git/ref/heads/{MAIN}")
-        require(pr.get("state") == "open" and pr.get("draft") is False and pr["head"]["sha"] == head
-                and pr["base"]["sha"] == base and ref["object"]["sha"] == base, "PR or main advanced")
-        print("Merged:", api.merge(n, head))
+    require_strict_rules(api, ruleset_id, actions_app_id)
+    api.publish_validated_status(head)
+    require_strict_rules(api, ruleset_id, actions_app_id)
+    # Recheck live PR and ref immediately before standard protected merge;
+    # GitHub atomically guards the exact HEAD and enforces strict base status.
+    pr = api.get(f"/repos/{REPO}/pulls/{n}")
+    ref = api.get(f"/repos/{REPO}/git/ref/heads/{MAIN}")
+    require(pr.get("state") == "open" and pr.get("draft") is False and pr["head"]["sha"] == head
+            and pr["base"]["sha"] == base and ref["object"]["sha"] == base, "PR or main advanced")
+    print("Merged:", api.merge(n, head))
 
 
 if __name__ == "__main__":
     try:
         run()
-    except (Invalid, ValueError, KeyError, TypeError, OSError) as exc:
+    except (Invalid, ApiUnavailable, ValueError, KeyError, TypeError, OSError) as exc:
         # Fixed diagnostics only: never print remote bodies, request tokens, or untrusted content.
         raise SystemExit("Catalog check failed; manual review required (" + type(exc).__name__ + ").") from None

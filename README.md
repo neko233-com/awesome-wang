@@ -6,7 +6,7 @@ Every entry below is a first-party seed from the Wang ecosystem. Independent com
 
 The initial directory covers audio, multimedia, image codecs, reliable datagrams and S3 request signing.
 
-Discover the exact revision in the catalog and follow the module repository's own installation guide and Wang toolchain declaration. The directory does not execute module code. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding a module. Automatic merge stays inactive until the protected ruleset and one controlled real PR canary have been verified.
+Discover the exact revision in the catalog and follow the module repository's own installation guide and Wang toolchain declaration. The directory does not execute module code. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding a module. Automatic merge stays inactive until the protected ruleset and one controlled real PR canary have been verified. Once enabled, the trusted default-branch scanner admits at most one eligible PR per hour; GitHub may delay or disable inactive public-repository schedules.
 
 ## 中文
 

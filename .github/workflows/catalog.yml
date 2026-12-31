@@ -1,9 +1,9 @@
 name: Catalog admission
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -13,24 +13,30 @@ concurrency:
 
 jobs:
   validate:
-    if: ${{ github.event.pull_request.draft == false }}
+    if: ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && vars.AWESOME_WANG_AUTOMERGE == 'enabled') || (github.event_name == 'workflow_dispatch' && startsWith(vars.AWESOME_WANG_AUTOMERGE, 'canary:'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
+    outputs:
+      number: ${{ steps.select.outputs.number }}
+      head: ${{ steps.select.outputs.head }}
+      base: ${{ steps.select.outputs.base }}
     steps:
-      - name: Checkout exact trusted base only
+      - name: Checkout exact trusted default branch only
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Validate exact PR metadata
+      - name: Select and validate at most one catalog PR
+        id: select
         env:
           GH_TOKEN: ${{ github.token }}
+          AWESOME_WANG_AUTOMERGE: ${{ vars.AWESOME_WANG_AUTOMERGE }}
         run: python3 -I -B scripts/validate_catalog.py validate
   merge:
-    if: ${{ vars.AWESOME_WANG_AUTOMERGE != '' }}
+    if: ${{ needs.validate.outputs.number != '' }}
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -39,10 +45,10 @@ jobs:
       pull-requests: write
       statuses: write
     steps:
-      - name: Checkout exact trusted base only
+      - name: Checkout exact trusted default branch only
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Revalidate and request protected merge
         env:
@@ -50,4 +56,7 @@ jobs:
           AWESOME_WANG_AUTOMERGE: ${{ vars.AWESOME_WANG_AUTOMERGE }}
           AWESOME_WANG_RULESET_ID: ${{ vars.AWESOME_WANG_RULESET_ID }}
           AWESOME_WANG_ACTIONS_APP_ID: ${{ vars.AWESOME_WANG_ACTIONS_APP_ID }}
+          AWESOME_WANG_SELECTED_NUMBER: ${{ needs.validate.outputs.number }}
+          AWESOME_WANG_SELECTED_HEAD: ${{ needs.validate.outputs.head }}
+          AWESOME_WANG_SELECTED_BASE: ${{ needs.validate.outputs.base }}
         run: python3 -I -B scripts/validate_catalog.py merge
