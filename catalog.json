@@ -16,6 +16,13 @@
       "version": "0.15.0"
     },
     {
+      "repository": "https://github.com/neko233-com/wang-http",
+      "module_path": ".",
+      "revision": "355ef18753aa647e4a623146bc1db74b7fb8802c",
+      "name": "wang-http",
+      "version": "0.2.0"
+    },
+    {
       "repository": "https://github.com/neko233-com/wang-image",
       "module_path": ".",
       "revision": "45932eb9b57f0c6e86a33eb52150051ea1cd19fc",
